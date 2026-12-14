@@ -6,6 +6,7 @@ Streamlit app that demonstrates Inverted Index, Positional Index, text processin
 ## Run
     pip install -r requirements.txt
     streamlit run app.py
+    python -m streamlit run app.py
 
 ## Files
 - `search_engine.py` - all algorithms (no UI code)

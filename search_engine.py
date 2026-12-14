@@ -1,4 +1,5 @@
 """Core search-engine logic: preprocessing, indexes, Boolean / Phrase / Soundex retrieval."""
+import bisect
 import math
 import re
 from collections import defaultdict
@@ -34,13 +35,16 @@ def stem(word):
 
 
 def analyze(text):
-    """Return one row per token: its ORIGINAL position, token, stop-word flag and stem.
-    Positions are counted before stop-word removal so phrase queries stay accurate."""
-    rows = []
+    """Return one row per token: original position, token, stop-word flag, stem and 'ipos' =
+    its position in the token stream AFTER stop-word removal (this is what the positional index stores)."""
+    rows, ipos = [], 0
     for pos, tok in enumerate(tokenize(text)):
         is_stop = tok in STOP_WORDS
         rows.append({"pos": pos, "token": tok, "stop": is_stop,
-                     "stem": None if is_stop else stem(tok)})
+                     "stem": None if is_stop else stem(tok),
+                     "ipos": None if is_stop else ipos})
+        if not is_stop:
+            ipos += 1
     return rows
 
 
@@ -101,7 +105,7 @@ def fmt(ids):
 def parse_query(query):
     """Parse  AND / OR / NOT / ( )  expressions into an AST.
     Precedence NOT > AND > OR.  Two operands side by side mean AND (implicit AND)."""
-    toks = re.findall(r"\(|\)|[A-Za-z0-9]+", query.replace("'", "").replace("\u2019", ""))
+    toks = re.findall(r"\(|\)|[A-Za-z0-9*]+", query.replace("'", "").replace("\u2019", ""))
     if not toks:
         raise ValueError("The query is empty.")
     state = {"i": 0}
@@ -159,17 +163,45 @@ def parse_query(query):
     ast = parse_or()
     if peek() is not None:
         raise ValueError(f"Unexpected '{peek()}' in the query.")
+
+    removed = []
+
+    def prune(node):
+        """Drop stop-word terms (like in the documents) together with the operator that joined them."""
+        t = node["t"]
+        if t == "term":
+            w = node["word"]
+            if "*" not in w and w in STOP_WORDS:
+                removed.append(w)
+                return None
+            return node
+        if t == "not":
+            a = prune(node["a"])
+            return None if a is None else {"t": "not", "a": a}
+        a, b = prune(node["a"]), prune(node["b"])
+        if a is None:
+            return b
+        if b is None:
+            return a
+        return {"t": t, "a": a, "b": b}
+
+    ast = prune(ast)
+    if ast is None:
+        raise ValueError("Every word of the query is a stop word - stop words are removed during processing "
+                         "(exactly like in the documents), so nothing is left to search for.")
     info = []
     for t in toks:
         if t in "()":
             info.append({"token": t, "type": "parenthesis", "stem": "-"})
         elif is_op(t):
             info.append({"token": t, "type": "operator", "stem": "-"})
+        elif "*" in t:
+            info.append({"token": t, "type": "wildcard term", "stem": "(not stemmed)"})
         elif t.lower() in STOP_WORDS:
-            info.append({"token": t, "type": "term (stop word)", "stem": "-"})
+            info.append({"token": t, "type": "stop word → removed", "stem": "-"})
         else:
             info.append({"token": t, "type": "term", "stem": stem(t.lower())})
-    return ast, info
+    return ast, info, list(dict.fromkeys(removed))
 
 
 def expr_of(node):
@@ -274,14 +306,26 @@ def intersect_plain(a, b):
             act = f"D{x} > D{y} \u2192 advance the right list"
             j += 1
         rows.append({"#": len(rows) + 1, "left": f"D{x}", "right": f"D{y}", "action": act})
-    return {"rows": rows, "comparisons": comps, "result": res}
+    return {"rows": rows, "comparisons": comps, "merge_steps": comps, "skip_tests": 0, "result": res}
 
 
-def intersect_skip(a, b):
-    sa, sb = skip_step(len(a)), skip_step(len(b))
-    rows, res, i, j, comps = [], [], 0, 0, 0
+def intersect_skip(a, b, side="both", dist=0):
+    """Merge with skip pointers.
+    side: which list(s) get skip pointers: "both" | "left" | "right" | "longer".
+    dist: skip distance (0 = automatic floor(sqrt(length)))."""
+    use_a = side in ("both", "left") or (side == "longer" and len(a) >= len(b))
+    use_b = side in ("both", "right") or (side == "longer" and len(b) > len(a))
+
+    def step_for(lst, use):
+        if not use:
+            return 0
+        s = dist if dist >= 2 else skip_step(len(lst))
+        return s if s >= 2 else 0
+
+    sa, sb = step_for(a, use_a), step_for(b, use_b)
+    rows, res, i, j, steps, tests, jumped = [], [], 0, 0, 0, 0, 0
     while i < len(a) and j < len(b):
-        comps += 1
+        steps += 1
         x, y = a[i], b[j]
         if x == y:
             res.append(x)
@@ -290,8 +334,9 @@ def intersect_skip(a, b):
             j += 1
         elif x < y:
             new, c, followed = _skip_advance(a, i, sa, y)
-            comps += c
+            tests += c
             if followed:
+                jumped += new - i - 1
                 act = (f"D{x} < D{y} and the skip target is \u2264 D{y} \u2192 SKIP left list: "
                        f"position {i} \u2192 {new} (D{x} \u2192 D{a[new]}), jumping over {new - i - 1} entries")
             elif c:
@@ -301,8 +346,9 @@ def intersect_skip(a, b):
             i = new
         else:
             new, c, followed = _skip_advance(b, j, sb, x)
-            comps += c
+            tests += c
             if followed:
+                jumped += new - j - 1
                 act = (f"D{x} > D{y} and the skip target is \u2264 D{x} \u2192 SKIP right list: "
                        f"position {j} \u2192 {new} (D{y} \u2192 D{b[new]}), jumping over {new - j - 1} entries")
             elif c:
@@ -311,7 +357,8 @@ def intersect_skip(a, b):
                 act = f"D{x} > D{y} \u2192 advance the right list (no skip pointer here)"
             j = new
         rows.append({"#": len(rows) + 1, "left": f"D{x}", "right": f"D{y}", "action": act})
-    return {"rows": rows, "comparisons": comps, "result": res}
+    return {"rows": rows, "comparisons": steps + tests, "merge_steps": steps, "skip_tests": tests,
+            "entries_skipped": jumped, "skip_steps": (sa, sb), "result": res}
 
 
 def union_merge(a, b):
@@ -363,12 +410,12 @@ class SearchEngine:
         raw_vocab = defaultdict(set)
         for doc_id, rows in self.analysis.items():
             for r in rows:
+                if r["stop"]:
+                    continue                                       # stop words are removed
                 if r["token"].isalpha():
                     raw_vocab[r["token"]].add(doc_id)
-                if r["stop"]:
-                    continue
-                inverted[r["stem"]].add(doc_id)                 # Inverted Index
-                positional[r["stem"]][doc_id].append(r["pos"])  # Positional Index
+                inverted[r["stem"]].add(doc_id)                    # Inverted Index
+                positional[r["stem"]][doc_id].append(r["ipos"])    # Positional Index
         self.inverted = {t: sorted(d) for t, d in sorted(inverted.items())}
         self.positional = {t: {d: p for d, p in sorted(docs.items())}
                            for t, docs in sorted(positional.items())}
@@ -377,15 +424,105 @@ class SearchEngine:
         for term in self.raw_vocab:
             sx[soundex(term)].append(term)
         self.soundex_index = {c: sorted(t) for c, t in sorted(sx.items())}
+        self._build_wildcard_indexes()
+
+    def _build_wildcard_indexes(self):
+        vocab = sorted(self.raw_vocab)
+        # Permuterm index: every rotation of  term$  points back to the term
+        rots = []
+        for t in vocab:
+            ts = t + "$"
+            for i in range(len(ts)):
+                rots.append((ts[i:] + ts[:i], t))
+        rots.sort()
+        self.perm_keys = [r for r, _ in rots]
+        self.perm_terms = [t for _, t in rots]
+        # k-gram indexes (k = 2 bigram, k = 3 trigram): gram -> terms containing it ($ marks word boundaries)
+        self.kgram = {}
+        for k in (2, 3):
+            idx = defaultdict(list)
+            for t in vocab:
+                padded = "$" + t + "$"
+                for g in sorted({padded[i:i + k] for i in range(len(padded) - k + 1)}):
+                    idx[g].append(t)
+            self.kgram[k] = {g: sorted(v) for g, v in sorted(idx.items())}
+
+    # ---- wildcard lookups ---------------------------------------------------
+    @staticmethod
+    def _wild_regex(pattern):
+        return re.compile(".*".join(re.escape(p) for p in pattern.split("*")))
+
+    def permuterm_lookup(self, pattern):
+        """Rotate the wildcard query so the * is at the end, then do a prefix search on the sorted rotations."""
+        parts = pattern.split("*")
+        p0, pn = parts[0], parts[-1]
+        if len(parts) == 1:
+            prefix, why = pattern + "$", "no wildcard: look up the rotation  term$"
+        elif pn:
+            prefix = pn + "$" + p0
+            why = f"rotate so the last * is at the end:  {pn}${p0}*   (prefix searched: {prefix})"
+        elif p0:
+            prefix = "$" + p0
+            why = f"the pattern ends with *:  ${p0}*   (prefix searched: {prefix})"
+        else:
+            prefix = max(parts, key=len)
+            why = f"pattern starts and ends with *: search rotations that begin with the longest literal part  ({prefix})"
+        if not prefix.strip("$"):
+            raise ValueError(f"The wildcard '{pattern}' needs at least one letter.")
+        i = bisect.bisect_left(self.perm_keys, prefix)
+        j = bisect.bisect_left(self.perm_keys, prefix + "\uffff")
+        rows = [{"rotation": self.perm_keys[x], "term": self.perm_terms[x]} for x in range(i, min(j, i + 15))]
+        candidates = sorted(set(self.perm_terms[i:j]))
+        rx = self._wild_regex(pattern)
+        terms = [t for t in candidates if rx.fullmatch(t)]
+        return {"method": "permuterm", "pattern": pattern, "prefix": prefix, "explain": why,
+                "n_rotations": j - i, "rotations": rows, "candidates": candidates, "terms": terms}
+
+    def kgram_lookup(self, pattern, k=2):
+        """Intersect the postings of every k-gram of the pattern, then drop false positives with a regex."""
+        idx = self.kgram[k]
+        parts = pattern.split("*")
+        grams = []
+        for n, p in enumerate(parts):
+            seg = ("$" if n == 0 else "") + p + ("$" if n == len(parts) - 1 else "")
+            grams += [seg[i:i + k] for i in range(len(seg) - k + 1)]
+        grams = list(dict.fromkeys(grams))
+        if not grams:
+            raise ValueError(f"The pattern '{pattern}' is too short for {k}-grams - use a longer pattern or a smaller k.")
+        cand = None
+        for g in grams:
+            ts = set(idx.get(g, []))
+            cand = ts if cand is None else cand & ts
+        candidates = sorted(cand)
+        rx = self._wild_regex(pattern)
+        terms = [t for t in candidates if rx.fullmatch(t)]
+        return {"method": "kgram", "k": k, "pattern": pattern,
+                "grams": [{"gram": g, "terms": len(idx.get(g, []))} for g in grams],
+                "candidates": candidates, "terms": terms}
+
+    def expand(self, pattern, wc=("permuterm", 2)):
+        """Expand a (wildcard) word into vocabulary terms and the documents containing them."""
+        method, k = wc
+        tr = self.permuterm_lookup(pattern) if method == "permuterm" else self.kgram_lookup(pattern, k)
+        detail = [{"term": t, "docs": self.raw_vocab[t]} for t in tr["terms"]]
+        tr["detail"] = detail
+        tr["docs"] = sorted({d for x in detail for d in x["docs"]})
+        return tr
 
     # ---- Boolean retrieval (term-document incidence matrix, bitwise on rows) ---
-    def boolean_search(self, query):
-        ast, tokens = parse_query(query)
+    def boolean_search(self, query, wc=("permuterm", 2)):
+        ast, tokens, removed = parse_query(query)
         steps = []
         add, h_not, h_and, h_or = _set_handlers(steps, self.universe)
 
         def leaf(word):
-            if word in STOP_WORDS:
+            if "*" in word:
+                exp = self.expand(word, wc)
+                res = set(exp["docs"])
+                add("TERM", word, f"wildcard '{word}' -> {len(exp['terms'])} term(s) via the "
+                    f"{'permuterm' if exp['method'] == 'permuterm' else str(exp['k']) + '-gram'} index "
+                    "-> OR of their rows", res, word=word, stem="(wildcard)", postings=sorted(res), expansion=exp)
+            elif word in STOP_WORDS:
                 res = set()
                 add("TERM", word, f"'{word}' is a stop word -> removed during processing, matches nothing", res,
                     word=word, stem="-", postings=[])
@@ -397,16 +534,23 @@ class SearchEngine:
             return res, word
 
         result, _ = evaluate(ast, leaf, h_not, h_and, h_or)
-        return {"tokens": tokens, "steps": steps, "result": sorted(result)}
+        return {"tokens": tokens, "removed": removed, "steps": steps, "result": sorted(result)}
 
     # ---- Inverted-index retrieval (postings merging, with / without skip pointers)
-    def index_search(self, query):
-        ast, tokens = parse_query(query)
+    def index_search(self, query, wc=("permuterm", 2)):
+        ast, tokens, removed = parse_query(query)
         steps = []
         all_docs = sorted(self.universe)
 
         def leaf(word):
-            if word in STOP_WORDS:
+            exp = None
+            if "*" in word:
+                exp = self.expand(word, wc)
+                postings, st = list(exp["docs"]), "(wildcard)"
+                detail = (f"wildcard '{word}' -> {len(exp['terms'])} term(s) via the "
+                          f"{'permuterm' if exp['method'] == 'permuterm' else str(exp['k']) + '-gram'} index "
+                          "-> union of their postings lists")
+            elif word in STOP_WORDS:
                 postings, st = [], "-"
                 detail = f"'{word}' is a stop word -> removed during processing, matches nothing"
             else:
@@ -415,7 +559,8 @@ class SearchEngine:
                 detail = f"'{word}' -> stem '{st}' -> postings list from the Inverted Index"
             step, ptrs = skip_pointers(postings)
             steps.append({"op": "TERM", "expr": word, "detail": detail, "word": word, "stem": st,
-                          "postings": postings, "skip_step": step, "skips": ptrs, "result": postings})
+                          "postings": postings, "skip_step": step, "skips": ptrs, "result": postings,
+                          "expansion": exp})
             return postings, word
 
         def h_not(a):
@@ -432,7 +577,7 @@ class SearchEngine:
             expr = f"({ls} AND {rs})"
             steps.append({"op": "AND (intersection)", "expr": expr,
                           "detail": f"{fmt(l)}  \u2229  {fmt(r)}", "plain": plain, "skip": skip,
-                          "skip_steps": (skip_step(len(l)), skip_step(len(r))), "result": plain["result"]})
+                          "left": l, "right": r, "result": plain["result"]})
             return plain["result"], expr
 
         def h_or(a, b):
@@ -444,7 +589,7 @@ class SearchEngine:
             return u["result"], expr
 
         result, _ = evaluate(ast, leaf, h_not, h_and, h_or)
-        return {"tokens": tokens, "steps": steps, "result": sorted(result)}
+        return {"tokens": tokens, "removed": removed, "steps": steps, "result": sorted(result)}
 
     # ---- Phrase query -------------------------------------------------------
     def phrase_search(self, query):
@@ -454,10 +599,10 @@ class SearchEngine:
         kept = [r for r in rows if not r["stop"]]
         if not kept:
             raise ValueError("The phrase has no searchable words (only stop words or empty).")
-        base = kept[0]["pos"]
+        base = kept[0]["ipos"]
         terms = []
         for r in kept:
-            terms.append({"term": r["stem"], "word": r["token"], "offset": r["pos"] - base,
+            terms.append({"term": r["stem"], "word": r["token"], "offset": r["ipos"] - base,
                           "postings": self.positional.get(r["stem"], {})})
         candidates = set(self.universe)
         for t in terms:
@@ -472,9 +617,26 @@ class SearchEngine:
         return {"cleaned": cleaned, "query_rows": rows, "terms": terms, "candidates": sorted(candidates),
                 "checks": checks, "result": result}
 
+    # ---- Permuterm / k-gram wildcard search — AND / OR / NOT aware ---------------
+    def wildcard_search(self, query, method="permuterm", k=2):
+        ast, tokens, removed = parse_query(query)
+        steps = []
+        add, h_not, h_and, h_or = _set_handlers(steps, self.universe)
+
+        def leaf(word):
+            exp = self.expand(word, (method, k))
+            res = set(exp["docs"])
+            kind = "wildcard" if "*" in word else "word"
+            add("TERM", word, f"{kind} '{word}' -> {len(exp['terms'])} matching term(s) -> documents containing any of them",
+                res, word=word, expansion=exp)
+            return res, word
+
+        result, _ = evaluate(ast, leaf, h_not, h_and, h_or)
+        return {"tokens": tokens, "removed": removed, "steps": steps, "result": sorted(result)}
+
     # ---- Soundex (phonetic) search — understands AND / OR / NOT -----------------
     def soundex_search(self, query):
-        ast, tokens = parse_query(query)
+        ast, tokens, removed = parse_query(query)
         steps = []
         add, h_not, h_and, h_or = _set_handlers(steps, self.universe)
 
@@ -493,4 +655,4 @@ class SearchEngine:
             return docs, word
 
         result, _ = evaluate(ast, leaf, h_not, h_and, h_or)
-        return {"tokens": tokens, "steps": steps, "result": sorted(result)}
+        return {"tokens": tokens, "removed": removed, "steps": steps, "result": sorted(result)}
