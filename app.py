@@ -176,15 +176,10 @@ def doc_table(ids, key, with_tokens=False):
             row["Tokens"] = len(engine.analysis[i])
         row["Preview"] = text[:160].replace("\n", " ") + ("…" if len(text) > 160 else "")
         rows.append(row)
-
-    # widget key مرتبط بمحتوى النتيجة، فأي نتيجة جديدة تبدأ باختيار فاضي
-    widget_key = f"{key}_{hash(tuple(ids))}"
     ev = st.dataframe(pd.DataFrame(rows), hide_index=True, on_select="rerun",
-                      selection_mode="single-row", key=widget_key)
+                      selection_mode="single-row", key=f"{key}_{hash(tuple(ids))}")
     RENDERED.add(key)
     last = st.session_state.setdefault("_last_pick", {})
-
-    # حماية إضافية: تجاهل أي index برا حدود القايمة
     sel = [r for r in ev.selection.rows if 0 <= r < len(ids)]
     if sel:
         token = (sel[0], ids[sel[0]])
